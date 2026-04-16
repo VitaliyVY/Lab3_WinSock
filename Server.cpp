@@ -2,11 +2,13 @@
 #include <ws2tcpip.h>
 #include <shellapi.h>
 
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #pragma comment(lib, "Ws2_32.lib")
@@ -91,9 +93,13 @@ string endpointToString(const sockaddr_in& ep) {
     return string(ip) + ":" + to_string(ntohs(ep.sin_port));
 }
 
-bool sameEndpoint(const sockaddr_in& a, const sockaddr_in& b) {
-    return a.sin_family == b.sin_family && a.sin_port == b.sin_port &&
-           a.sin_addr.s_addr == b.sin_addr.s_addr;
+string sanitizeForFileName(string value) {
+    for (char& c : value) {
+        if (!(isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_')) {
+            c = '_';
+        }
+    }
+    return value;
 }
 
 bool sendPacket(SOCKET s, PacketHeaderHost header, const char* payload, size_t payloadSize,
@@ -161,12 +167,12 @@ void openTextFile(const string& path) {
     }
 }
 
-bool saveTransfer(const TransferState& state) {
+bool saveTransfer(const TransferState& state, const string& clientKey) {
     if (!state.initialized || state.receivedCount != state.totalParts) {
         return false;
     }
 
-    string outName = "received_" + state.fileName;
+    string outName = "received_" + sanitizeForFileName(clientKey) + "_" + state.fileName;
     ofstream out(outName, ios::binary);
     if (!out.is_open()) {
         cout << "Cannot create output file: " << outName << '\n';
@@ -192,7 +198,7 @@ bool saveTransfer(const TransferState& state) {
 }
 
 void initTransferFromMeta(TransferState& state, const PacketHeaderHost& h,
-                          const vector<char>& payload) {
+                          const vector<char>& payload, const string& clientKey) {
     state.initialized = true;
     state.mode = h.mode;
     state.totalParts = (h.totalParts == 0) ? 1 : h.totalParts;
@@ -205,8 +211,8 @@ void initTransferFromMeta(TransferState& state, const PacketHeaderHost& h,
     state.received.assign(state.totalParts, false);
     state.receivedCount = 0;
 
-    cout << "Transfer initialized. File: " << state.fileName << ", mode: " << state.mode
-         << ", parts: " << state.totalParts << '\n';
+    cout << "[" << clientKey << "] Transfer initialized. File: " << state.fileName
+         << ", mode: " << state.mode << ", parts: " << state.totalParts << '\n';
 }
 
 void acceptLoopCodeFragmentExample() {
@@ -277,94 +283,91 @@ int main() {
     }
 
     cout << "UDP server is running on port " << kDiscoveryPort << '\n';
-    cout << "Waiting for broadcast DISCOVER...\n";
+    cout << "Waiting for packets from clients...\n";
+
+    unordered_map<string, TransferState> sessions;
 
     while (true) {
-        sockaddr_in clientAddr{};
-        PacketHeaderHost header{};
-        vector<char> payload;
+        sockaddr_in from{};
+        PacketHeaderHost h{};
+        vector<char> p;
 
-        // Accept-like loop for UDP: wait for first DISCOVER packet.
-        while (true) {
-            if (!recvPacket(serverSocket, header, payload, clientAddr)) {
-                continue;
-            }
-            if (header.type == PACKET_DISCOVER) {
-                break;
-            }
+        if (!recvPacket(serverSocket, h, p, from)) {
+            continue;
         }
 
-        cout << "Client discovered: " << endpointToString(clientAddr) << '\n';
+        const string clientKey = endpointToString(from);
 
-        PacketHeaderHost offer{};
-        offer.type = PACKET_OFFER;
-        const string offerMsg = "OFFER";
-        sendPacket(serverSocket, offer, offerMsg.data(), offerMsg.size(), clientAddr);
+        if (h.type == PACKET_DISCOVER) {
+            cout << "Client discovered: " << clientKey << '\n';
+            PacketHeaderHost offer{};
+            offer.type = PACKET_OFFER;
+            const string offerMsg = "OFFER";
+            sendPacket(serverSocket, offer, offerMsg.data(), offerMsg.size(), from);
+            continue;
+        }
 
-        TransferState transfer;
-        bool sessionFinished = false;
+        if (h.type == PACKET_META) {
+            auto& transfer = sessions[clientKey];
+            initTransferFromMeta(transfer, h, p, clientKey);
+            continue;
+        }
 
-        while (!sessionFinished) {
-            sockaddr_in from{};
-            PacketHeaderHost h{};
-            vector<char> p;
-
-            if (!recvPacket(serverSocket, h, p, from)) {
+        if (h.type == PACKET_DATA) {
+            auto it = sessions.find(clientKey);
+            if (it == sessions.end() || !it->second.initialized) {
+                cout << "[" << clientKey << "] DATA before META. Ignored.\n";
                 continue;
             }
 
-            if (!sameEndpoint(from, clientAddr)) {
+            TransferState& transfer = it->second;
+            if (h.partIndex >= transfer.totalParts) {
+                cout << "[" << clientKey << "] Invalid part index " << h.partIndex
+                     << ". Ignored.\n";
                 continue;
             }
 
-            if (h.type == PACKET_META) {
-                initTransferFromMeta(transfer, h, p);
-                continue;
+            if (!transfer.received[h.partIndex]) {
+                transfer.parts[h.partIndex] = p;
+                transfer.received[h.partIndex] = true;
+                ++transfer.receivedCount;
             }
 
-            if (h.type == PACKET_DATA) {
-                if (!transfer.initialized) {
-                    cout << "DATA before META. Ignored.\n";
-                    continue;
-                }
-                if (h.partIndex >= transfer.totalParts) {
-                    cout << "Invalid part index " << h.partIndex << ". Ignored.\n";
-                    continue;
-                }
+            cout << "[" << clientKey << "] Part " << (h.partIndex + 1) << "/"
+                 << transfer.totalParts << " received, size = " << p.size() << '\n';
 
-                if (!transfer.received[h.partIndex]) {
-                    transfer.parts[h.partIndex] = p;
-                    transfer.received[h.partIndex] = true;
-                    ++transfer.receivedCount;
-                }
-
-                cout << "Part " << (h.partIndex + 1) << "/" << transfer.totalParts
-                     << " received, size = " << p.size() << '\n';
-
-                if (transfer.receivedCount == transfer.totalParts) {
-                    bool ok = saveTransfer(transfer);
-                    PacketHeaderHost ack{};
-                    ack.type = PACKET_ACK;
-                    string ackMsg = ok ? "RECEIVED_OK" : "RECEIVED_FAILED";
-                    sendPacket(serverSocket, ack, ackMsg.data(), ackMsg.size(), clientAddr);
-                    sessionFinished = true;
-                }
-                continue;
-            }
-
-            if (h.type == PACKET_DONE) {
-                bool ok = saveTransfer(transfer);
+            if (transfer.receivedCount == transfer.totalParts) {
+                bool ok = saveTransfer(transfer, clientKey);
                 PacketHeaderHost ack{};
                 ack.type = PACKET_ACK;
-                string ackMsg = ok ? "RECEIVED_OK" : "RECEIVED_INCOMPLETE";
-                sendPacket(serverSocket, ack, ackMsg.data(), ackMsg.size(), clientAddr);
-                sessionFinished = true;
-                continue;
+                string ackMsg = ok ? "RECEIVED_OK" : "RECEIVED_FAILED";
+                sendPacket(serverSocket, ack, ackMsg.data(), ackMsg.size(), from);
+                sessions.erase(it);
+                cout << "Session finished for " << clientKey
+                     << ". Active sessions: " << sessions.size() << '\n';
             }
+            continue;
         }
 
-        cout << "Session finished for " << endpointToString(clientAddr) << "\n\n";
-        cout << "Waiting for next client...\n";
+        if (h.type == PACKET_DONE) {
+            auto it = sessions.find(clientKey);
+            bool ok = false;
+            if (it != sessions.end()) {
+                ok = saveTransfer(it->second, clientKey);
+            }
+
+            PacketHeaderHost ack{};
+            ack.type = PACKET_ACK;
+            string ackMsg = ok ? "RECEIVED_OK" : "RECEIVED_INCOMPLETE";
+            sendPacket(serverSocket, ack, ackMsg.data(), ackMsg.size(), from);
+
+            if (it != sessions.end()) {
+                sessions.erase(it);
+            }
+            cout << "Session finished for " << clientKey
+                 << ". Active sessions: " << sessions.size() << '\n';
+            continue;
+        }
     }
 
     closesocket(serverSocket);

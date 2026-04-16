@@ -8,7 +8,9 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #pragma comment(lib, "Ws2_32.lib")
@@ -24,6 +26,7 @@ namespace {
     constexpr int kDefaultMode = 2;
     constexpr int kDefaultRecordBookLast2 = 66;
     constexpr const char* kDefaultServerIpDebug = "127.0.0.1";
+    constexpr int kDefaultClientsCount = 1;
 
     enum PacketType : uint32_t {
         PACKET_DISCOVER = 1,
@@ -189,7 +192,118 @@ namespace {
     void printUsage() {
         cout << "Usage:\n";
         cout << "  Client.exe <file.txt> <mode 1|2> <record_book_last2digits>"
-            " [broadcast_ip] [port]\n";
+            " [broadcast_ip] [port] [clients_count]\n";
+    }
+
+    bool runClientSession(int clientId, const string& fileNameOnly, const vector<char>& fileData,
+        uint32_t fileSize, uint32_t totalParts, int mode, const string& broadcastIp,
+        uint16_t discoveryPort, mutex& logMutex) {
+        auto log = [&](const string& text) {
+            lock_guard<mutex> lock(logMutex);
+            cout << "[Client " << clientId << "] " << text << '\n';
+        };
+
+        SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (sock == INVALID_SOCKET) {
+            log("socket() failed");
+            return false;
+        }
+
+        BOOL broadcastEnable = TRUE;
+        setsockopt(sock, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&broadcastEnable),
+            sizeof(broadcastEnable));
+
+        int timeoutMs = 5000;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs),
+            sizeof(timeoutMs));
+
+        sockaddr_in broadcastAddr{};
+        broadcastAddr.sin_family = AF_INET;
+        broadcastAddr.sin_port = htons(discoveryPort);
+        if (InetPtonA(AF_INET, broadcastIp.c_str(), &broadcastAddr.sin_addr) != 1) {
+            log("Invalid broadcast IP");
+            closesocket(sock);
+            return false;
+        }
+
+        PacketHeaderHost discover{};
+        discover.type = PACKET_DISCOVER;
+        const string discoverMsg = "DISCOVER";
+        if (!sendPacket(sock, discover, discoverMsg.data(), discoverMsg.size(), broadcastAddr)) {
+            log("Failed to send DISCOVER packet");
+            closesocket(sock);
+            return false;
+        }
+        log("DISCOVER sent to " + broadcastIp + ":" + to_string(discoveryPort));
+
+        sockaddr_in serverAddr{};
+        PacketHeaderHost answer{};
+        vector<char> answerPayload;
+        if (!recvPacket(sock, answer, answerPayload, serverAddr) || answer.type != PACKET_OFFER) {
+            log("Server OFFER not received (timeout or invalid response)");
+            closesocket(sock);
+            return false;
+        }
+
+        log("OFFER received. Server selected.");
+
+        PacketHeaderHost meta{};
+        meta.type = PACKET_META;
+        meta.mode = static_cast<uint32_t>(mode);
+        meta.totalParts = totalParts;
+        meta.fileSize = fileSize;
+        if (!sendPacket(sock, meta, fileNameOnly.data(), fileNameOnly.size(), serverAddr)) {
+            log("Failed to send META packet");
+            closesocket(sock);
+            return false;
+        }
+
+        log("Sending file: " + fileNameOnly + ", bytes: " + to_string(fileSize) +
+            ", mode: " + to_string(mode) + ", parts: " + to_string(totalParts));
+
+        for (uint32_t i = 0; i < totalParts; ++i) {
+            uint32_t start = static_cast<uint32_t>((static_cast<uint64_t>(fileSize) * i) / totalParts);
+            uint32_t end =
+                static_cast<uint32_t>((static_cast<uint64_t>(fileSize) * (i + 1)) / totalParts);
+            uint32_t chunk = end - start;
+
+            PacketHeaderHost data{};
+            data.type = PACKET_DATA;
+            data.mode = static_cast<uint32_t>(mode);
+            data.totalParts = totalParts;
+            data.partIndex = i;
+            data.fileSize = fileSize;
+
+            const char* chunkPtr = (chunk > 0) ? (fileData.data() + start) : nullptr;
+            if (!sendPacket(sock, data, chunkPtr, chunk, serverAddr)) {
+                log("Failed to send DATA packet for fragment " + to_string(i + 1));
+                closesocket(sock);
+                return false;
+            }
+        }
+
+        PacketHeaderHost done{};
+        done.type = PACKET_DONE;
+        done.mode = static_cast<uint32_t>(mode);
+        done.totalParts = totalParts;
+        done.fileSize = fileSize;
+        sendPacket(sock, done, nullptr, 0, serverAddr);
+
+        PacketHeaderHost ack{};
+        vector<char> ackPayload;
+        sockaddr_in ackFrom{};
+        bool ok = false;
+        if (recvPacket(sock, ack, ackPayload, ackFrom) && ack.type == PACKET_ACK) {
+            string ackText(ackPayload.begin(), ackPayload.end());
+            log("Server ACK: " + ackText);
+            ok = (ackText == "RECEIVED_OK");
+        }
+        else {
+            log("ACK not received. UDP delivery is not guaranteed.");
+        }
+
+        closesocket(sock);
+        return ok;
     }
 }  // namespace
 
@@ -199,6 +313,7 @@ int main(int argc, char* argv[]) {
     int recordBookLast2 = kDefaultRecordBookLast2;
     string broadcastIp = kDefaultServerIpDebug;
     uint16_t discoveryPort = kDiscoveryPortDefault;
+    int clientsCount = kDefaultClientsCount;
     bool launchedWithDefaults = false;
 
     if (argc < 4) {
@@ -208,7 +323,8 @@ int main(int argc, char* argv[]) {
         cout << "Using defaults for Visual Studio debug run:\n";
         cout << "  file = " << filePath << ", mode = " << mode
             << ", record_book_last2digits = " << recordBookLast2
-            << ", ip = " << broadcastIp << ", port = " << discoveryPort << "\n\n";
+            << ", ip = " << broadcastIp << ", port = " << discoveryPort
+            << ", clients_count = " << clientsCount << "\n\n";
         printUsage();
         cout << '\n';
     }
@@ -218,10 +334,16 @@ int main(int argc, char* argv[]) {
         recordBookLast2 = atoi(argv[3]);
         broadcastIp = (argc >= 5) ? argv[4] : "255.255.255.255";
         discoveryPort = (argc >= 6) ? static_cast<uint16_t>(atoi(argv[5])) : kDiscoveryPortDefault;
+        clientsCount = (argc >= 7) ? atoi(argv[6]) : kDefaultClientsCount;
     }
 
     if (mode != 1 && mode != 2) {
         cout << "Mode must be 1 or 2\n";
+        return 1;
+    }
+
+    if (clientsCount < 1) {
+        cout << "clients_count must be >= 1\n";
         return 1;
     }
 
@@ -267,116 +389,43 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (sock == INVALID_SOCKET) {
-        cout << "socket() failed\n";
-        WSACleanup();
-        return 1;
-    }
-
-    BOOL broadcastEnable = TRUE;
-    setsockopt(sock, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&broadcastEnable),
-        sizeof(broadcastEnable));
-
-    int timeoutMs = 5000;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs),
-        sizeof(timeoutMs));
-
-    sockaddr_in broadcastAddr{};
-    broadcastAddr.sin_family = AF_INET;
-    broadcastAddr.sin_port = htons(discoveryPort);
-    if (InetPtonA(AF_INET, broadcastIp.c_str(), &broadcastAddr.sin_addr) != 1) {
-        cout << "Invalid broadcast IP\n";
-        closesocket(sock);
-        WSACleanup();
-        return 1;
-    }
-
-    PacketHeaderHost discover{};
-    discover.type = PACKET_DISCOVER;
-    const string discoverMsg = "DISCOVER";
-    if (!sendPacket(sock, discover, discoverMsg.data(), discoverMsg.size(), broadcastAddr)) {
-        cout << "Failed to send DISCOVER packet\n";
-        closesocket(sock);
-        WSACleanup();
-        return 1;
-    }
-    cout << "DISCOVER sent to " << broadcastIp << ":" << discoveryPort << '\n';
-
-    sockaddr_in serverAddr{};
-    PacketHeaderHost answer{};
-    vector<char> answerPayload;
-    if (!recvPacket(sock, answer, answerPayload, serverAddr) || answer.type != PACKET_OFFER) {
-        cout << "Server OFFER not received (timeout or invalid response)\n";
-        closesocket(sock);
-        WSACleanup();
-        return 1;
-    }
-
-    cout << "OFFER received. Server selected.\n";
-
     const string fileNameOnly = getFileNameOnly(filePath);
-    PacketHeaderHost meta{};
-    meta.type = PACKET_META;
-    meta.mode = static_cast<uint32_t>(mode);
-    meta.totalParts = totalParts;
-    meta.fileSize = fileSize;
-    if (!sendPacket(sock, meta, fileNameOnly.data(), fileNameOnly.size(), serverAddr)) {
-        cout << "Failed to send META packet\n";
-        closesocket(sock);
-        WSACleanup();
-        return 1;
+    mutex logMutex;
+    vector<int> sessionResults(static_cast<size_t>(clientsCount), 0);
+    vector<thread> workers;
+    workers.reserve(static_cast<size_t>(clientsCount));
+
+    cout << "Launching " << clientsCount << " client(s)...\n";
+    for (int i = 0; i < clientsCount; ++i) {
+        workers.emplace_back([&, i]() {
+            sessionResults[static_cast<size_t>(i)] =
+                runClientSession(i + 1, fileNameOnly, fileData, fileSize, totalParts, mode,
+                    broadcastIp, discoveryPort, logMutex)
+                ? 1
+                : 0;
+            });
     }
 
-    cout << "Sending file: " << fileNameOnly << ", bytes: " << fileSize
-        << ", mode: " << mode << ", parts: " << totalParts << '\n';
-
-    for (uint32_t i = 0; i < totalParts; ++i) {
-        uint32_t start = static_cast<uint32_t>((static_cast<uint64_t>(fileSize) * i) / totalParts);
-        uint32_t end =
-            static_cast<uint32_t>((static_cast<uint64_t>(fileSize) * (i + 1)) / totalParts);
-        uint32_t chunk = end - start;
-
-        PacketHeaderHost data{};
-        data.type = PACKET_DATA;
-        data.mode = static_cast<uint32_t>(mode);
-        data.totalParts = totalParts;
-        data.partIndex = i;
-        data.fileSize = fileSize;
-
-        const char* chunkPtr = (chunk > 0) ? (fileData.data() + start) : nullptr;
-        if (!sendPacket(sock, data, chunkPtr, chunk, serverAddr)) {
-            cout << "Failed to send DATA packet for fragment " << (i + 1) << '\n';
-            closesocket(sock);
-            WSACleanup();
-            return 1;
-        }
-
-        cout << "Fragment " << (i + 1) << "/" << totalParts << " sent, size = " << chunk << '\n';
-    }
-
-    PacketHeaderHost done{};
-    done.type = PACKET_DONE;
-    done.mode = static_cast<uint32_t>(mode);
-    done.totalParts = totalParts;
-    done.fileSize = fileSize;
-    sendPacket(sock, done, nullptr, 0, serverAddr);
-
-    PacketHeaderHost ack{};
-    vector<char> ackPayload;
-    sockaddr_in ackFrom{};
-    if (recvPacket(sock, ack, ackPayload, ackFrom) && ack.type == PACKET_ACK) {
-        string ackText(ackPayload.begin(), ackPayload.end());
-        cout << "Server ACK: " << ackText << '\n';
-        if (ackText == "RECEIVED_OK") {
-            openTextFile(resolvedPath);
+    for (auto& worker : workers) {
+        if (worker.joinable()) {
+            worker.join();
         }
     }
-    else {
-        cout << "ACK not received. UDP delivery is not guaranteed.\n";
+
+    int successCount = 0;
+    for (int ok : sessionResults) {
+        if (ok) {
+            ++successCount;
+        }
     }
 
-    closesocket(sock);
+    cout << "Completed: " << successCount << "/" << clientsCount
+        << " client(s) received RECEIVED_OK ACK.\n";
+
+    if (clientsCount == 1 && successCount == 1) {
+        openTextFile(resolvedPath);
+    }
+
     WSACleanup();
-    return 0;
+    return (successCount > 0) ? 0 : 1;
 }
